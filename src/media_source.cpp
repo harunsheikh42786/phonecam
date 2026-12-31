@@ -622,10 +622,120 @@ STDMETHODIMP PhoneCamMediaStream::GetMediaSource(IMFMediaSource** ppSource) {
     return S_OK;
 }
 
+// IMFActivate COM entry point required by Windows 11 MFCreateVirtualCamera / Frame Server.
+// Forwards IMFAttributes to MFCreateAttributes() and activates PhoneCamMediaSource on demand.
+class PhoneCamActivate final : public IMFActivate {
+public:
+    PhoneCamActivate() : m_refCount(1) {
+        DllAddRef();
+        InitializeCriticalSection(&m_cs);
+        MFCreateAttributes(&m_attrs, 8);
+    }
+
+    ~PhoneCamActivate() {
+        ShutdownObject();
+        DeleteCriticalSection(&m_cs);
+        DllRelease();
+    }
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMFAttributes || riid == IID_IMFActivate) {
+            *ppv = static_cast<IMFActivate*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&m_refCount));
+        if (c == 0) delete this;
+        return c;
+    }
+
+    // IMFActivate
+    STDMETHODIMP ActivateObject(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        EnterCriticalSection(&m_cs);
+        if (!m_source) {
+            m_source.Attach(new (std::nothrow) PhoneCamMediaSource());
+            if (!m_source) {
+                LeaveCriticalSection(&m_cs);
+                return E_OUTOFMEMORY;
+            }
+        }
+        HRESULT hr = m_source->QueryInterface(riid, ppv);
+        LeaveCriticalSection(&m_cs);
+        return hr;
+    }
+
+    STDMETHODIMP ShutdownObject() override {
+        EnterCriticalSection(&m_cs);
+        if (m_source) {
+            m_source->Shutdown();
+            m_source.Reset();
+        }
+        LeaveCriticalSection(&m_cs);
+        return S_OK;
+    }
+
+    STDMETHODIMP DetachObject() override {
+        EnterCriticalSection(&m_cs);
+        m_source.Reset();
+        LeaveCriticalSection(&m_cs);
+        return S_OK;
+    }
+
+    // IMFAttributes forwarding
+    STDMETHODIMP GetItem(REFGUID k, PROPVARIANT* v) override { return m_attrs ? m_attrs->GetItem(k, v) : E_FAIL; }
+    STDMETHODIMP GetItemType(REFGUID k, MF_ATTRIBUTE_TYPE* t) override { return m_attrs ? m_attrs->GetItemType(k, t) : E_FAIL; }
+    STDMETHODIMP CompareItem(REFGUID k, REFPROPVARIANT v, BOOL* r) override { return m_attrs ? m_attrs->CompareItem(k, v, r) : E_FAIL; }
+    STDMETHODIMP Compare(IMFAttributes* o, MF_ATTRIBUTES_MATCH_TYPE t, BOOL* r) override { return m_attrs ? m_attrs->Compare(o, t, r) : E_FAIL; }
+    STDMETHODIMP GetUINT32(REFGUID k, UINT32* v) override { return m_attrs ? m_attrs->GetUINT32(k, v) : E_FAIL; }
+    STDMETHODIMP GetUINT64(REFGUID k, UINT64* v) override { return m_attrs ? m_attrs->GetUINT64(k, v) : E_FAIL; }
+    STDMETHODIMP GetDouble(REFGUID k, double* v) override { return m_attrs ? m_attrs->GetDouble(k, v) : E_FAIL; }
+    STDMETHODIMP GetGUID(REFGUID k, GUID* v) override { return m_attrs ? m_attrs->GetGUID(k, v) : E_FAIL; }
+    STDMETHODIMP GetStringLength(REFGUID k, UINT32* l) override { return m_attrs ? m_attrs->GetStringLength(k, l) : E_FAIL; }
+    STDMETHODIMP GetString(REFGUID k, LPWSTR s, UINT32 sz, UINT32* l) override { return m_attrs ? m_attrs->GetString(k, s, sz, l) : E_FAIL; }
+    STDMETHODIMP GetAllocatedString(REFGUID k, LPWSTR* s, UINT32* l) override { return m_attrs ? m_attrs->GetAllocatedString(k, s, l) : E_FAIL; }
+    STDMETHODIMP GetBlobSize(REFGUID k, UINT32* sz) override { return m_attrs ? m_attrs->GetBlobSize(k, sz) : E_FAIL; }
+    STDMETHODIMP GetBlob(REFGUID k, UINT8* b, UINT32 sz, UINT32* out) override { return m_attrs ? m_attrs->GetBlob(k, b, sz, out) : E_FAIL; }
+    STDMETHODIMP GetAllocatedBlob(REFGUID k, UINT8** b, UINT32* sz) override { return m_attrs ? m_attrs->GetAllocatedBlob(k, b, sz) : E_FAIL; }
+    STDMETHODIMP GetUnknown(REFGUID k, REFIID r, LPVOID* p) override { return m_attrs ? m_attrs->GetUnknown(k, r, p) : E_FAIL; }
+    STDMETHODIMP SetItem(REFGUID k, REFPROPVARIANT v) override { return m_attrs ? m_attrs->SetItem(k, v) : E_FAIL; }
+    STDMETHODIMP DeleteItem(REFGUID k) override { return m_attrs ? m_attrs->DeleteItem(k) : E_FAIL; }
+    STDMETHODIMP DeleteAllItems() override { return m_attrs ? m_attrs->DeleteAllItems() : E_FAIL; }
+    STDMETHODIMP SetUINT32(REFGUID k, UINT32 v) override { return m_attrs ? m_attrs->SetUINT32(k, v) : E_FAIL; }
+    STDMETHODIMP SetUINT64(REFGUID k, UINT64 v) override { return m_attrs ? m_attrs->SetUINT64(k, v) : E_FAIL; }
+    STDMETHODIMP SetDouble(REFGUID k, double v) override { return m_attrs ? m_attrs->SetDouble(k, v) : E_FAIL; }
+    STDMETHODIMP SetGUID(REFGUID k, REFGUID v) override { return m_attrs ? m_attrs->SetGUID(k, v) : E_FAIL; }
+    STDMETHODIMP SetString(REFGUID k, LPCWSTR v) override { return m_attrs ? m_attrs->SetString(k, v) : E_FAIL; }
+    STDMETHODIMP SetBlob(REFGUID k, const UINT8* b, UINT32 sz) override { return m_attrs ? m_attrs->SetBlob(k, b, sz) : E_FAIL; }
+    STDMETHODIMP SetUnknown(REFGUID k, IUnknown* u) override { return m_attrs ? m_attrs->SetUnknown(k, u) : E_FAIL; }
+    STDMETHODIMP LockStore() override { return m_attrs ? m_attrs->LockStore() : E_FAIL; }
+    STDMETHODIMP UnlockStore() override { return m_attrs ? m_attrs->UnlockStore() : E_FAIL; }
+    STDMETHODIMP GetCount(UINT32* c) override { return m_attrs ? m_attrs->GetCount(c) : E_FAIL; }
+    STDMETHODIMP GetItemByIndex(UINT32 i, GUID* k, PROPVARIANT* v) override { return m_attrs ? m_attrs->GetItemByIndex(i, k, v) : E_FAIL; }
+    STDMETHODIMP CopyAllItems(IMFAttributes* d) override { return m_attrs ? m_attrs->CopyAllItems(d) : E_FAIL; }
+
+private:
+    LONG m_refCount;
+    CRITICAL_SECTION m_cs;
+    ComPtr<IMFAttributes> m_attrs;
+    ComPtr<PhoneCamMediaSource> m_source;
+};
+
 HRESULT CreatePhoneCamMediaSource(REFIID riid, void** ppv) {
-    auto* src = new (std::nothrow) PhoneCamMediaSource();
-    if (!src) return E_OUTOFMEMORY;
-    HRESULT hr = src->QueryInterface(riid, ppv);
-    src->Release();
+    auto* act = new (std::nothrow) PhoneCamActivate();
+    if (!act) return E_OUTOFMEMORY;
+    HRESULT hr = act->QueryInterface(riid, ppv);
+    act->Release();
     return hr;
 }

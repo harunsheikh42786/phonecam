@@ -18,11 +18,14 @@ Get-ChildItem $ScriptDir -Include "*.dll","*.exe" -Recurse | Unblock-File -Error
 Copy-Item (Join-Path $ScriptDir "PhoneCamVirtualCam.dll") -Destination $InstallDir -Force
 Copy-Item (Join-Path $ScriptDir "PhoneCamVCamTool.exe") -Destination $InstallDir -Force
 
-# 1. Register COM class under HKLM
+# Ensure Windows Frame Server (LOCAL SERVICE) can read and execute the DLL.
+& icacls.exe $InstallDir /grant "*S-1-5-19:(OI)(CI)(RX)" /Q | Out-Null
+
+# 1. Register COM class under HKLM (wait properly since regsvr32 is a GUI subsystem exe)
 $dllPath = Join-Path $InstallDir "PhoneCamVirtualCam.dll"
-& regsvr32.exe /s $dllPath
-if ($LASTEXITCODE -ne 0) {
-    throw "regsvr32 failed with exit code $LASTEXITCODE"
+$regProc = Start-Process -FilePath "regsvr32.exe" -ArgumentList "/s", "`"$dllPath`"" -Wait -PassThru
+if ($regProc.ExitCode -ne 0) {
+    throw "regsvr32 failed with exit code $($regProc.ExitCode)"
 }
 
 # 2. Register Windows 11 Virtual Camera via MFCreateVirtualCamera
