@@ -28,7 +28,30 @@ static const UINT32 kDefaultWidth  = 1280;
 static const UINT32 kDefaultHeight = 720;
 static const UINT32 kDefaultFps    = 30;
 static const UINT64 kFrameDuration = 10000000ULL / kDefaultFps; // 333,333 (100-ns units)
-static const DWORD  kStreamId      = 1;
+static const DWORD  kStreamId      = 0;
+
+static void VcamLog(const char* msg) {
+    HANDLE hFile = CreateFileW(
+        L"C:\\ProgramData\\PhoneCam\\vcam.log",
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        char line[512];
+        int n = wsprintfA(line, "[%02u:%02u:%02u.%03u] %s\r\n",
+            st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+        if (n > 0) {
+            DWORD written = 0;
+            WriteFile(hFile, line, static_cast<DWORD>(n), &written, nullptr);
+        }
+        CloseHandle(hFile);
+    }
+}
 
 // Grants full access to SYSTEM, Local Service, Admins, and Authenticated Users (non-admin Java app).
 static SECURITY_ATTRIBUTES CreateSharedSecurityAttributes(PSECURITY_DESCRIPTOR* outSd) {
@@ -194,11 +217,14 @@ static HRESULT CreateVideoMediaType(REFGUID subtype, UINT32 w, UINT32 h, UINT32 
     if (FAILED(hr)) return hr;
     hr = MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE, fps, 1);
     if (FAILED(hr)) return hr;
+    MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE_RANGE_MIN, fps, 1);
+    MFSetAttributeRatio(type.Get(), MF_MT_FRAME_RATE_RANGE_MAX, fps, 1);
     hr = MFSetAttributeRatio(type.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
     if (FAILED(hr)) return hr;
     UINT32 sampleSize = (subtype == MFVideoFormat_NV12) ? (w * h * 3 / 2) : (w * h * 4);
     hr = type->SetUINT32(MF_MT_SAMPLE_SIZE, sampleSize);
     if (FAILED(hr)) return hr;
+    type->SetUINT32(MF_MT_AVG_BITRATE, sampleSize * fps * 8);
     type->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
     type->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, TRUE);
     UINT32 stride = (subtype == MFVideoFormat_NV12) ? w : (w * 4);
@@ -287,6 +313,15 @@ public:
         if (!m_reader.ReadFrameBgra(m_bgraBuffer.data(), kDefaultWidth, kDefaultHeight)) {
             FillStandbyFrame();
         }
+        if (m_frameIndex == 0) {
+            VcamLog("RequestSample: delivering first frame");
+        }
+        // Pace output smoothly to ~30 FPS so Frame Server never spins CPU.
+        ULONGLONG nowMs = GetTickCount64();
+        if (m_lastSampleMs != 0 && nowMs - m_lastSampleMs < 30) {
+            Sleep(static_cast<DWORD>(30 - (nowMs - m_lastSampleMs)));
+        }
+        m_lastSampleMs = GetTickCount64();
 
         ComPtr<IMFSample> sample;
         HRESULT hr = MFCreateSample(&sample);
@@ -419,6 +454,7 @@ private:
     MF_STREAM_STATE m_state;
     GUID m_activeFormat;
     uint64_t m_frameIndex;
+    ULONGLONG m_lastSampleMs = 0;
     bool m_shutdown;
     SharedFrameReader m_reader;
     std::vector<uint8_t> m_bgraBuffer;
@@ -437,6 +473,7 @@ public:
             m_attributes->SetString(MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, PHONECAM_VCAM_FRIENDLY_NAME);
         }
         BuildPresentationDescriptor();
+        VcamLog("PhoneCamMediaSource created");
     }
 
     ~PhoneCamMediaSource() {
@@ -508,14 +545,15 @@ public:
             LeaveCriticalSection(&m_cs);
             return MF_E_SHUTDOWN;
         }
+        VcamLog("PhoneCamMediaSource::Start called");
         MediaEventType ev = m_started ? MEUpdatedStream : MENewStream;
         m_started = true;
         HRESULT hr = m_eventQueue->QueueEventParamUnk(ev, GUID_NULL, S_OK, m_stream.Get());
         if (SUCCEEDED(hr)) {
-            hr = m_stream->Start(pVarStart);
+            hr = m_eventQueue->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, pVarStart);
         }
         if (SUCCEEDED(hr)) {
-            hr = m_eventQueue->QueueEventParamVar(MESourceStarted, GUID_NULL, S_OK, pVarStart);
+            hr = m_stream->Start(pVarStart);
         }
         LeaveCriticalSection(&m_cs);
         return hr;
@@ -559,7 +597,10 @@ public:
 
     STDMETHODIMP GetStreamAttributes(DWORD streamId, IMFAttributes** ppAttrs) override {
         if (!ppAttrs) return E_POINTER;
-        if (streamId != kStreamId || !m_stream || !m_stream->Attributes()) return MF_E_INVALIDSTREAMNUMBER;
+        if (streamId != kStreamId || !m_stream || !m_stream->Attributes()) {
+            VcamLog("GetStreamAttributes: invalid streamId");
+            return MF_E_INVALIDSTREAMNUMBER;
+        }
         *ppAttrs = m_stream->Attributes();
         (*ppAttrs)->AddRef();
         return S_OK;
@@ -602,6 +643,9 @@ private:
             m_pd->SelectStream(0);
         }
         m_stream.Attach(new (std::nothrow) PhoneCamMediaStream(this, sd.Get()));
+        if (m_stream) {
+            m_stream->SetStreamState(MF_STREAM_STATE_STOPPED);
+        }
     }
 
     LONG m_refCount;
@@ -663,6 +707,7 @@ public:
     STDMETHODIMP ActivateObject(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
         *ppv = nullptr;
+        VcamLog("PhoneCamActivate::ActivateObject called");
         EnterCriticalSection(&m_cs);
         if (!m_source) {
             m_source.Attach(new (std::nothrow) PhoneCamMediaSource());
